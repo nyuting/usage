@@ -1,0 +1,14 @@
+{
+  "name": "usage",
+  "owner": {
+    "name": "Yuting"
+  },
+  "description": "The usage plugin: Claude Code usage readings, a subagent ledger and rules of thumb.",
+  "plugins": [
+    {
+      "name": "usage",
+      "description": "Takes your Claude Code usage reading at session start, logs a ledger row when a subagent stops, and loads rules of thumb for choosing a subagent's model and effort.",
+      "source": "./"
+    }
+  ]
+}

@@ -1,11 +1,42 @@
 # usage
 
-What Claude Code costs you, and how to spend it: [rules of thumb](rules-of-thumb.md) for picking
-a model and effort for each subagent, and the two small scripts that measured them.
+What Claude Code costs you, and how to spend it: [rules of thumb](skills/model-choice/rules-of-thumb.md)
+for picking a model and effort for each subagent, and the two small scripts that measured them.
+Installed as a plugin, it takes your usage reading at session start and logs each subagent's
+cost when it stops.
+
+## Install the plugin
+
+```sh
+claude plugin marketplace add nyuting/usage
+claude plugin install usage@usage
+```
+
+- **At session start** a hook prints each usage window's dollars and estimated percentage into
+  the session: the 5-hour window, the week, and the week of a model with its own limit (Fable).
+  When Claude Code's cached reading is over an hour old, the hook first refreshes it by opening
+  `/usage` in a headless `claude -p`; that makes no model reply, so it costs no usage.
+
+  ```text
+  Usage reading at session start (usage plugin):
+    weekly        $  120.40   ~21.1 % (19.8-23.0, 6 readings), 40 % of the window gone, pace -19
+  ```
+
+- **When a subagent stops** a hook appends its row to `~/.claude/usage_ledger.md`: model,
+  effort, calls, output tokens, dollars, and the share of your weekly limit those dollars make.
+  The last two cells are yours: fix rounds (how many times you sent it back) and the outcome.
+
+  ```text
+  | 2026-12-14 | myrepo 44844e | cold reader (general-purpose) | Sonnet 5.5 | low | 3 | 2.1 k out | 0.42 | 0.07 |  |  |
+  ```
+- **Two skills:** `/usage:reading` takes a fresh reading on demand; `/usage:model-choice` loads
+  the rules of thumb before you choose a subagent's model and effort.
+
+The hooks need [`uv`](https://docs.astral.sh/uv/) on your `PATH`.
 
 ## The rules
 
-[`rules-of-thumb.md`](rules-of-thumb.md) says which model suits which role (writer, checker,
+[`rules-of-thumb.md`](skills/model-choice/rules-of-thumb.md) says which model suits which role (writer, checker,
 judge, cold reader), what each typically costs, and how to keep a lead session cheap. Each rule
 has the measurement behind it. Start there.
 

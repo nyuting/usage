@@ -1,0 +1,9 @@
+{
+  "name": "usage",
+  "version": "0.2.0",
+  "description": "Takes your Claude Code usage reading at session start, logs a ledger row when a subagent stops, and loads rules of thumb for choosing a subagent's model and effort.",
+  "author": { "name": "Yuting" },
+  "homepage": "https://github.com/nyuting/usage",
+  "repository": "https://github.com/nyuting/usage",
+  "license": "MIT"
+}

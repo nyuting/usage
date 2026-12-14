@@ -7,6 +7,8 @@ Run: uv run --no-project python usage.py
      [--model-window claude-fable]            the model with its own weekly window
      [--five-hour-reset 15:20] [--weekly-reset "Fri 11:00"]  saved once given; for no reading
      [--session SESSION_ID] [--logs DIR ...]
+     --session-start                           the plugin's SessionStart hook: refresh, calibrate, estimate
+     --ledger-row                              the plugin's SubagentStop hook: one ledger row from stdin
 
 Reads every transcript under ~/.claude/projects/ (sessions and their subagents), counts each
 model reply once (by message id and request id), and prices its tokens at the API rates below.
@@ -19,7 +21,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import shutil
 import statistics
+import subprocess
+import sys
 from collections import defaultdict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -30,6 +36,9 @@ STATE_FILE = Path.home() / ".claude" / "usage_reset.json"  # the resets last giv
 LIMITS_FILE = Path.home() / ".claude" / "usage_limits.json"  # what statusline.py last saved
 CLAUDE_JSON = Path.home() / ".claude.json"  # Claude Code caches the /usage figures here
 CALIBRATIONS_FILE = Path.home() / ".claude" / "usage_calibrations.json"  # every reading taken
+LEDGER_FILE = Path.home() / ".claude" / "usage_ledger.md"  # one row per delegated agent
+REFRESHING = "USAGE_REFRESHING"  # set for the `claude -p /usage` child, so its own SessionStart hook stops
+REFRESH_TIMEOUT_S = 45  # the SessionStart hook is given 90 s in hooks/hooks.json
 READING_MAX_AGE = timedelta(hours=1)  # an older percentage is not calibrated against
 RECENT_READINGS = 10  # the rate drifts, so an estimate uses only the latest readings
 WEEK, FIVE_HOURS = timedelta(days=7), timedelta(hours=5)
@@ -72,9 +81,10 @@ class Window(NamedTuple):
 
 
 def read_replies(folders: list[Path]) -> list[dict]:
-    """Every model reply under some transcripts folders, once, with its cost and where it came from."""
+    """Every model reply under some transcripts folders (or in single transcripts), once, with its cost."""
     replies = {}
-    for path in (path for folder in folders for path in folder.rglob("*.jsonl")):
+    paths = [path for item in folders for path in (item.rglob("*.jsonl") if item.is_dir() else [item])]
+    for path in paths:
         meta_path = path.with_suffix(".meta.json")
         meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
         is_subagent = path.parent.name == "subagents"
@@ -171,6 +181,33 @@ def cached_reading(model_name: str) -> dict[str, Figure]:
         return reading
     except (OSError, KeyError, TypeError, ValueError, AttributeError):
         return {}
+
+
+def cache_fetched_at() -> datetime | None:
+    """When Claude Code last cached the /usage figures, or None if there is no cache of the known shape."""
+    try:
+        cache = json.loads(CLAUDE_JSON.read_text(encoding="utf-8"))["cachedUsageUtilization"]
+        return datetime.fromtimestamp(cache["fetchedAtMs"] / 1000, tz=UTC).astimezone()
+    except (OSError, KeyError, TypeError, ValueError):
+        return None
+
+
+def refresh_cache(now: datetime) -> None:
+    """Open /usage in a headless Claude Code, which refreshes the cache without a model reply.
+
+    Skipped when the cache is under an hour old. Any failure leaves the cache as it was.
+    """
+    fetched = cache_fetched_at()
+    claude = os.environ.get("CLAUDE_CODE_EXECPATH") or shutil.which("claude")
+    if (fetched and now - fetched < READING_MAX_AGE) or not claude:
+        return
+    command = [claude, "-p", "--no-session-persistence", "--model", "haiku", "--", "/usage"]
+    try:
+        subprocess.run(
+            command, env=os.environ | {REFRESHING: "1"}, capture_output=True, timeout=REFRESH_TIMEOUT_S
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        pass
 
 
 def status_line_reading() -> dict[str, Figure]:
@@ -371,6 +408,61 @@ def print_session(replies: list[dict], session: str) -> None:
         print(f"  {label:48s} {model:18s} {effort:6s} {calls:4d} calls {output:>9,} out  ${cost:7.2f}")
 
 
+def model_label(model: str) -> str:
+    """The name a ledger row uses: "claude-opus-5-5-20260401" is "Opus 5.5"."""
+    family, *rest = model.removeprefix("claude-").split("-")
+    version = ".".join(part for part in rest if part.isdigit() and len(part) < 4)
+    return f"{family.title()} {version}".strip()
+
+
+def ledger_row(hook: dict, now: datetime) -> str:
+    """One subagent's ledger row from the SubagentStop hook's input, priced from its own transcript.
+
+    The weekly % uses the median of the kept weekly readings. Fix rounds and the outcome are
+    left for the lead to fill.
+    """
+    replies = read_replies([Path(hook["agent_transcript_path"])])
+    by_model: dict[str, float] = defaultdict(float)
+    for reply in replies:
+        by_model[reply["model"]] += reply["cost"]
+    dollars = sum(by_model.values())
+    rates = [row["usd_per_pct"] for row in load_calibrations() if row["window"] == "weekly"]
+    rates = [rate for rate in rates[-RECENT_READINGS:] if rate > 0]
+    effort = hook.get("effort")
+    effort = effort.get("level") if isinstance(effort, dict) else effort
+    description = replies[0]["description"] if replies else ""
+    agent_type = hook.get("agent_type", "")
+    cells = [
+        f"{now:%Y-%m-%d}",
+        f"{Path(hook.get('cwd', '')).name} {hook.get('session_id', '')[:6]}".strip(),
+        f"{description} ({agent_type})" if description and agent_type else description or agent_type,
+        model_label(max(by_model, key=by_model.__getitem__)) if by_model else "",
+        effort or (replies[0]["effort"] if replies else "") or "default",
+        str(len(replies)),
+        f"{sum(reply['output_tokens'] for reply in replies) / 1000:.1f} k out",
+        f"{dollars:.2f}",
+        f"{dollars / statistics.median(rates):.2f}" if rates else "",
+        "",
+        "",
+    ]
+    return "| " + " | ".join(cell.replace("|", "/") for cell in cells) + " |"
+
+
+def append_ledger_row(row: str) -> None:
+    """Add a row to LEDGER_FILE, writing its heading first if the file is new."""
+    if not LEDGER_FILE.exists():
+        columns = "Date Session Agent Model Effort Calls Tokens $ Weekly_% Fix_rounds Outcome".split()
+        LEDGER_FILE.write_text(
+            "# Usage ledger\n\nOne row per delegated agent, written when it stops. Fill in fix rounds,"
+            " the outcome, and a lesson in `usage.md` if one was learnt.\n\n"
+            f"| {' | '.join(column.replace('_', ' ') for column in columns)} |\n"
+            f"|{' :-- |' * len(columns)}\n",
+            encoding="utf-8",
+        )
+    with LEDGER_FILE.open("a", encoding="utf-8") as ledger:
+        ledger.write(row + "\n")
+
+
 def print_calibration(rows: list[dict], windows: dict[str, Window], now: datetime) -> None:
     """Each window's percentage, dollars and dollars per 1 %, and how old a reading was."""
     if not rows:
@@ -399,11 +491,26 @@ def main(argv: list[str] | None = None, now: datetime | None = None) -> None:
     parser.add_argument("--weekly-reset", help='the weekly reset /usage shows, e.g. "Fri 11:00"')
     parser.add_argument("--session", help="a session id: break it down by agent")
     parser.add_argument("--logs", type=Path, action="append", help="a transcripts folder; repeat for several")
+    hook = parser.add_mutually_exclusive_group()
+    hook.add_argument("--session-start", action="store_true", help="refresh the cache, calibrate, estimate")
+    hook.add_argument("--ledger-row", action="store_true", help="append a SubagentStop input's ledger row")
     args = parser.parse_args(argv)
     if args.calibrate is not None and len(args.calibrate) not in (0, 2, 3):
         parser.error("--calibrate takes no figures (the latest reading), two (WEEKLY FIVE_HOUR) or three")
 
+    if args.session_start:
+        if os.environ.get(REFRESHING):
+            return
+        refresh_cache(now or datetime.now().astimezone())  # first, so "now" is not before the new reading
+        args.calibrate = []
+        print("Usage reading at session start (usage plugin):")
     now = now or datetime.now().astimezone()
+    if args.ledger_row:
+        try:
+            append_ledger_row(ledger_row(json.load(sys.stdin), now))
+        except (OSError, KeyError, TypeError, ValueError) as error:  # a hook must never stop the session
+            print(f"usage: no ledger row: {error!r}", file=sys.stderr)
+        return
     replies = read_replies(args.logs or [PROJECTS])
     model_name = args.model_window.removeprefix("claude-")
     reading = load_reading(model_name)
@@ -442,7 +549,8 @@ def main(argv: list[str] | None = None, now: datetime | None = None) -> None:
         print(f"  no price for {model}: counted as $0; add it to PRICES")
     if args.calibrate is not None:
         print_calibration(rows, windows, now)
-    print_days(replies, now)
+    if not args.session_start:
+        print_days(replies, now)
     if args.session:
         print_session(replies, args.session)
 

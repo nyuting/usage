@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import io
 import json
+import subprocess
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -62,6 +64,9 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(usage, "LIMITS_FILE", tmp_path / "usage_limits.json")
     monkeypatch.setattr(usage, "CLAUDE_JSON", tmp_path / ".claude.json")
     monkeypatch.setattr(usage, "CALIBRATIONS_FILE", tmp_path / "usage_calibrations.json")
+    monkeypatch.setattr(usage, "LEDGER_FILE", tmp_path / "usage_ledger.md")
+    monkeypatch.setenv("CLAUDE_CODE_EXECPATH", "claude")
+    monkeypatch.delenv(usage.REFRESHING, raising=False)
     (tmp_path / "projects" / "demo").mkdir(parents=True)
     return tmp_path
 
@@ -105,6 +110,18 @@ def test_an_unsplit_cache_write_is_priced_as_five_minute() -> None:
 )
 def test_a_price_key_matches_the_model_or_its_prefix_at_a_hyphen(model: str, key: str | None) -> None:
     assert usage.price_for(model) == (usage.PRICES[key] if key else None)
+
+
+@pytest.mark.parametrize(
+    ("model", "label"),
+    [
+        ("claude-opus-5-5", "Opus 5.5"),
+        ("claude-haiku-5-5-20260401", "Haiku 5.5"),
+        ("claude-fable-5", "Fable 5"),
+    ],
+)
+def test_a_ledger_names_a_model_by_family_and_version(model: str, label: str) -> None:
+    assert usage.model_label(model) == label
 
 
 def test_a_model_with_no_price_costs_nothing_and_is_named(home: Path) -> None:
@@ -313,3 +330,106 @@ def test_a_reading_over_an_hour_old_is_not_calibrated(home: Path, capsys: pytest
     statusline.status_line(json.dumps({"rate_limits": LIMITS}), usage.LIMITS_FILE, NOW)
     usage.main(["--calibrate"], NOW + timedelta(minutes=61))
     assert "no reading in the last hour; open /usage" in capsys.readouterr().out
+
+
+def test_session_start_refreshes_a_stale_cache_then_calibrates_from_it(
+    home: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    line = record("m1", NOW - timedelta(hours=1), output_tokens=1_000_000)  # $20
+    (home / "projects" / "demo" / "s1.jsonl").write_text(line + "\n", encoding="utf-8")
+    usage.CLAUDE_JSON.write_text(json.dumps(cache(1, 1, 1, NOW - timedelta(hours=2))), encoding="utf-8")
+    calls = []
+
+    def opens_usage(command: list[str], env: dict, **_: object) -> None:
+        calls.append((command, env.get(usage.REFRESHING)))
+        usage.CLAUDE_JSON.write_text(json.dumps(cache(10, 0, 10)), encoding="utf-8")
+
+    monkeypatch.setattr(usage.subprocess, "run", opens_usage)
+    usage.main(["--session-start"], NOW)
+
+    out = capsys.readouterr().out
+    assert calls == [(["claude", "-p", "--no-session-persistence", "--model", "haiku", "--", "/usage"], "1")]
+    assert "10.0 % = $20.00: 1 % = $2.00, cap = $200  (cache, 0 min ago)" in out
+    assert "Per day" not in out
+
+
+def test_session_start_with_a_fresh_cache_does_not_refresh(
+    home: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    usage.CLAUDE_JSON.write_text(json.dumps(cache(10, 0, 10, NOW - timedelta(minutes=59))), encoding="utf-8")
+    monkeypatch.setattr(usage.subprocess, "run", lambda *_, **__: pytest.fail("refreshed a fresh cache"))
+    usage.main(["--session-start"], NOW)
+    assert "Usage reading at session start" in capsys.readouterr().out
+
+
+def test_session_start_with_a_failed_refresh_keeps_the_last_reading(
+    home: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    line = record("m1", NOW - timedelta(hours=1), output_tokens=1_000_000)  # $20
+    (home / "projects" / "demo" / "s1.jsonl").write_text(line + "\n", encoding="utf-8")
+    usage.CLAUDE_JSON.write_text("{}", encoding="utf-8")  # no cache of the known shape
+    usage.save_calibrations([{"window": "weekly", "until": "earlier", "usd_per_pct": 4.0}])
+
+    def times_out(*_: object, **__: object) -> None:
+        raise subprocess.TimeoutExpired("claude", usage.REFRESH_TIMEOUT_S)
+
+    monkeypatch.setattr(usage.subprocess, "run", times_out)
+    usage.main(["--session-start"], NOW)
+
+    out = capsys.readouterr().out
+    assert "no reading in the last hour; open /usage" in out
+    assert "weekly        $   20.00   ~5.0 %" in out
+
+
+def test_session_start_inside_its_own_refresh_does_nothing(
+    home: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(usage.REFRESHING, "1")
+    monkeypatch.setattr(
+        usage.subprocess, "run", lambda *_, **__: pytest.fail("refreshed from inside a refresh")
+    )
+    usage.main(["--session-start"], NOW)
+    assert capsys.readouterr().out == ""
+
+
+def test_a_subagent_row_is_priced_from_its_own_transcript_only(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = home / "projects" / "demo"
+    lead = record("m1", NOW - timedelta(hours=1), output_tokens=1_000_000)  # $20, the lead's
+    (session / "s1abcdef.jsonl").write_text(lead + "\n", encoding="utf-8")
+    subagents = session / "s1abcdef" / "subagents"
+    subagents.mkdir(parents=True)
+    lines = [
+        record("m2", NOW - timedelta(minutes=9), "claude-sonnet-5-5", output_tokens=500_000),  # $5
+        record("m3", NOW - timedelta(minutes=8), "claude-haiku-5-5", output_tokens=2_000_000),  # $1
+    ]
+    (subagents / "agent-a1.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (subagents / "agent-a1.meta.json").write_text('{"description": "cold reader | README"}', encoding="utf-8")
+    usage.save_calibrations([{"window": "weekly", "until": "earlier", "usd_per_pct": 4.0}])
+    hook = {
+        "session_id": "s1abcdef",
+        "cwd": "/repos/demo",
+        "agent_type": "Explore",
+        "effort": {"level": "low"},
+        "agent_transcript_path": str(subagents / "agent-a1.jsonl"),
+    }
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(hook)))
+
+    usage.main(["--ledger-row"], NOW)
+
+    rows = usage.LEDGER_FILE.read_text(encoding="utf-8").splitlines()
+    assert rows[-3].startswith("| Date | Session | Agent |")
+    assert rows[-1] == (
+        "| 2026-12-07 | demo s1abcd | cold reader / README (Explore) | Sonnet 5.5 | low | 2 "
+        "| 2500.0 k out | 6.00 | 1.50 |  |  |"
+    )
+
+
+def test_a_ledger_row_from_a_bad_input_writes_nothing_and_does_not_fail(
+    home: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("sys.stdin", io.StringIO('{"session_id": "s1"}'))
+    usage.main(["--ledger-row"], NOW)
+    assert not usage.LEDGER_FILE.exists()
+    assert "no ledger row" in capsys.readouterr().err
